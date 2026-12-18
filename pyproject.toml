@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dataflow-guard"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lakehouse/SQL-to-MCP Information-Flow Control & Quantitative Declassification Firewall for Tool-Using Agents"
 readme = "README.md"
 license = { text = "MIT" }

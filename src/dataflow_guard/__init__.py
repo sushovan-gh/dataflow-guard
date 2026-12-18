@@ -46,7 +46,7 @@ from dataflow_guard.sql_lineage import (
     SQLLineageAnalyzer,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BOTTOM_LABEL",

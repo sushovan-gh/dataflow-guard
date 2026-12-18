@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/sushovan-gh/dataflow-guard"
 url: "https://github.com/sushovan-gh/dataflow-guard"
 license: MIT
-version: "0.1.0"
+version: "0.1.1"
 date-released: "2026-12-17"
 doi: 10.5281/zenodo.25366165
 abstract: "Fine-grained relational information-flow control and quantitative declassification for lakehouse-to-MCP agent systems."
