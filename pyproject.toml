@@ -38,6 +38,10 @@ bench = [
     "matplotlib>=3.8.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/sushovan-gh/dataflow-guard"
+Repository = "https://github.com/sushovan-gh/dataflow-guard"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/dataflow_guard"]
 
