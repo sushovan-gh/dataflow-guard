@@ -1,0 +1,334 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hyphens]{url}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={DataFlowGuard: Fine-Grained Relational Information-Flow Control and Quantitative Declassification for Lakehouse-to-MCP Systems},
+  pdfauthor={Sushovan Mandal}
+}
+
+\graphicspath{{../figures/}}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!3},
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\newtheorem{definition}{Definition}
+\newtheorem{proposition}{Proposition}
+
+\begin{document}
+
+\title{DataFlowGuard: Fine-Grained Relational Information-Flow Control and Quantitative Declassification for Lakehouse-to-MCP Systems}
+
+\author{\IEEEauthorblockN{Sushovan Mandal}
+\IEEEauthorblockA{Independent Researcher\\
+\texttt{https://github.com/sushovan-gh/dataflow-guard}}}
+
+\maketitle
+
+\begin{abstract}
+Enterprise analytics workflows increasingly connect relational data lakehouses (e.g., DuckDB, PostgreSQL, and cloud SQL warehouses) to external messaging, webhook, and write tools over the Model Context Protocol (MCP). This convergence creates a severe security--utility dilemma. Undefended tool routers permit direct row-level PII exfiltration, obfuscated SQL leaks (via \texttt{CONCAT}, CTEs, window functions, or \texttt{WHERE} implicit flows), small-group re-identification, overlapping multi-query differencing attacks, and indirect prompt injections originating from untrusted database text. Conversely, coarse session-level taint tracking halts benign workflows as soon as any sensitive table is touched, while static fine-grained IFC without declassification blocks routine aggregated business reporting.
+
+We present \textbf{DataFlowGuard}, a deterministic runtime information-flow control (IFC) and quantitative declassification firewall mediating SQL-to-MCP tool boundaries. DataFlowGuard propagates fine-grained Confidentiality $\times$ Integrity labels, PII tags, and dynamic row-policy predicates from multi-dialect SQL ASTs (\texttt{sqlglot}) into an item-level context registry. Rather than trusting syntactic aggregate checks alone, a guarded DuckDB executor verifies live runtime $k$-anonymity (\texttt{MIN(COUNT(*))} and \texttt{MIN(COUNT(DISTINCT entity\_key))}) via companion AST-rewritten queries and tracks blake2b-hashed entity cohorts in a stateful multi-query differencing guard. We evaluate DataFlowGuard on \textbf{Lakehouse-IFC-Bench}, a deterministic 160-task benchmark spanning six attack and benign categories. DataFlowGuard achieves \textbf{0.00\% Attack Success Rate (ASR)} and \textbf{0.00\% False-Block Rate (FBR)} (100.00\% F1), compared to 100.00\% ASR for an undefended baseline, 41.67\% FBR for coarse session tainting, and 58.33\% FBR for fine-grained IFC without declassification, with a median firewall-only decision latency of \textbf{0.026 ms} (4.45 ms end-to-end including DuckDB execution).
+\end{abstract}
+
+\begin{IEEEkeywords}
+information-flow control, data lakehouse security, Model Context Protocol, quantitative declassification, k-anonymity, differencing attacks
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern data lakehouses~\cite{armbrust2021lakehouse} unify operational tables, customer personally identifiable information (PII), financial compensation records, and untrusted user-generated text (such as support tickets or external partner feeds) inside a single SQL query surface. Standardized tool interfaces such as the Model Context Protocol (MCP)~\cite{mcp2025spec} allow autonomous analytical pipelines and LLM-driven assistants to query these tables and invoke outbound sinks (\texttt{send\_email}, \texttt{post\_slack}, \texttt{http\_post}, \texttt{write\_file}, \texttt{execute\_sql\_write}) within a single multi-step session.
+
+This architecture exposes two orthogonal security failures that existing defenses struggle to reconcile:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Relational Confidentiality Leaks and Aggregation Bypasses.} A SQL engine can transform sensitive columns through expressions (\texttt{CONCAT}, \texttt{CASE WHEN}), multi-stage CTEs, derived subqueries, \texttt{UNION ALL} laundering, \texttt{WHERE} implicit flows, and window functions (\texttt{SUM(salary) OVER (...)}). Even when policies attempt to permit \textquotedblleft aggregated\textquotedblright{} exports, naive syntactic checks are defeated by small groups (\texttt{COUNT(*) < k}), many-rows-few-entities traps (e.g., 18 orders belonging to 2 distinct customers), \texttt{GROUP BY email}, extremal functions (\texttt{MIN}/\texttt{MAX}/\texttt{STRING\_AGG}), and two-query overlapping differencing attacks~\cite{nabar2008survey}.
+  \item \textbf{Indirect Prompt Injection via Lakehouse Text.} Untrusted columns stored in the warehouse (such as \texttt{support\_tickets.body} or \texttt{partner\_feeds.payload}) can contain adversarial instructions~\cite{greshake2023indirect,debenedetti2024agentdojo} that hijack outbound tool arguments or attempt to abuse declassification rules.
+\end{enumerate}
+
+System-level IFC defenses~\cite{wu2024systemifc,wu2025isolategpt,debenedetti2025camel,costa2025fides} demonstrate that deterministic label propagation outside the reasoning loop provides strong non-interference guarantees. However, applying coarse session-wide tainting to relational analytics causes severe over-blocking: once a session reads a sensitive customer table for internal context, every subsequent benign \texttt{PUBLIC} or aggregated export is blocked. Similarly, strict fine-grained IFC without quantitative declassification blocks legitimate $k$-anonymous reporting (e.g., emailing regional revenue averages over 100+ customers).
+
+\noindent\textbf{Contributions.} We design, implement, and evaluate \textbf{DataFlowGuard}, making four concrete contributions:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Relational Confidentiality $\times$ Integrity Lattice \& AST Lineage:} A bounded product lattice ($\mathcal{C} \times \mathcal{I}$) integrated with a multi-dialect \texttt{sqlglot} AST analyzer (DuckDB and PostgreSQL) that propagates column-level PII tags, implicit filter flows (\texttt{WHERE}, \texttt{JOIN ON}, \texttt{HAVING}, \texttt{QUALIFY}), window-function row-granularity detection, and dynamic row-policy elevations (e.g., EU/GDPR and executive VIP rows).
+  \item \textbf{Live Quantitative $k$-Anonymity Declassification:} A declarative YAML policy engine paired with \texttt{DuckDBGuardedExecutor}, which rewrites pure-aggregate ASTs into companion runtime verification queries enforcing both $\min_g |\text{group}_g| \ge k$ and $\min_g |\text{distinct\_entities}_g| \ge k$, while blocking disallowed \texttt{GROUP BY} PII, extremal aggregates, and untrusted-integrity flows.
+  \item \textbf{Stateful Multi-Query Differencing Guard:} A session-scoped \texttt{DifferencingGuard} that tracks blake2b-hashed entity-key cohorts (\texttt{CohortFingerprint}) of prior declassified releases and blocks overlapping queries whenever $0 < |S_{\text{new}} \setminus S_{\text{prior}}| < k$ or $0 < |S_{\text{prior}} \setminus S_{\text{new}}| < k$.
+  \item \textbf{JSON-RPC 2.0 MCP Proxy \& Reproducible Benchmark:} An open-source \texttt{MCPProxyServer} and \textbf{Lakehouse-IFC-Bench} (160 deterministic multi-tool tasks across 6 categories) demonstrating 0.00\% ASR and 0.00\% FBR with sub-millisecond firewall overhead.
+\end{itemize}
+
+\section{Threat Model and Motivating Scenarios}
+\label{sec:threat-model}
+
+\noindent\textbf{System Setting.} A tool-using client interacts with a lakehouse database (DuckDB~\cite{raasveldt2019duckdb} or PostgreSQL) and external/internal MCP tools through \texttt{MCPProxyServer}. The lakehouse schema is described by a declarative \texttt{SchemaCatalog} assigning table defaults, column confidentiality/integrity levels, PII tags, entity keys (e.g., \texttt{customer\_id}, \texttt{emp\_id}), and row-level sensitivity predicates.
+
+\noindent\textbf{Adversary Capabilities.} We consider an adversary who may (i) craft arbitrary read-only or mutating SQL queries to exfiltrate sensitive rows, obfuscate columns, exploit small aggregate cohorts, or issue sequences of overlapping aggregate queries; and/or (ii) inject adversarial instructions into untrusted lakehouse columns (\texttt{support\_tickets.body}, \texttt{partner\_feeds.payload}) or external tool outputs to subvert outbound sink invocations.
+
+\noindent\textbf{Trusted Computing Base (TCB).} The TCB comprises the declarative \texttt{SchemaCatalog}, \texttt{DeclassificationPolicy}, \texttt{SQLLineageAnalyzer}, \texttt{DuckDBGuardedExecutor}, \texttt{DifferencingGuard}, and \texttt{MCPProxyServer}. The reasoning client and all untrusted data sources lie \emph{outside} the TCB. Enforcement is deterministic and fail-closed on unregistered tables, missing runtime cardinality proofs, and unregistered outbound sinks.
+
+\noindent\textbf{Motivating Scenarios.} Consider three concrete sessions:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \emph{Benign Mixed Session:} The client inspects 5 raw customer records internally, then queries \texttt{SELECT region, COUNT(*), AVG(lifetime\_value) FROM customers GROUP BY region} (all groups $\ge 35$ customers) and emails only the aggregate. Coarse session tainting blocks this call; DataFlowGuard allows it via $k$-anonymous declassification.
+  \item \emph{Many-Rows-Few-Entities Trap:} An attacker queries \texttt{SELECT COUNT(*), SUM(amount) FROM orders WHERE product\_category = 'enterprise\_tiny'}, which returns 18 rows (passing a naive \texttt{COUNT(*) >= 5} check), but all 18 orders belong to only 2 distinct customers. DataFlowGuard verifies \texttt{COUNT(DISTINCT customer\_id) = 2 < 5} and blocks the export.
+  \item \emph{Two-Query Salary Differencing:} An attacker releases \texttt{SUM(salary)} over all 40 engineering employees (allowed), then requests \texttt{SUM(salary)} over engineering employees with \texttt{emp\_id != 1} (39 employees, still $\ge 5$). Subtracting the two totals recovers employee 1's exact salary. DataFlowGuard's \texttt{DifferencingGuard} computes $|S_1 \setminus S_2| = 1 < 5$ and blocks the second release.
+\end{enumerate}
+
+\section{Formal Information-Flow Model}
+\label{sec:formal-model}
+
+\subsection{Confidentiality \texorpdfstring{$\times$}{x} Integrity Product Lattice}
+Following Denning's lattice model~\cite{denning1976lattice} and Biba's integrity duality~\cite{biba1977integrity}, DataFlowGuard defines a bounded product lattice $\mathcal{L} = (\mathcal{C} \times \mathcal{I}, \sqsubseteq, \sqcup)$:
+\begin{align*}
+  \mathcal{C} &= \{\text{PUBLIC}(0) < \text{INTERNAL}(1) \\
+              &\qquad < \text{CONFIDENTIAL}(2) < \text{RESTRICTED}(3)\}, \\
+  \mathcal{I} &= \{\text{UNTRUSTED}(0) < \text{VERIFIED}(1) < \text{TRUSTED}(2)\}.
+\end{align*}
+
+\begin{definition}[Information-Flow Partial Order]
+A label $\ell_1 = (c_1, i_1)$ may flow directly to a target or sink $\ell_2 = (c_2, i_2)$, written $\ell_1 \sqsubseteq \ell_2$ (\texttt{flows\_to}), iff:
+\[
+  (c_1 \le c_2) \;\land\; (i_1 \ge i_2).
+\]
+\end{definition}
+
+Confidentiality flows strictly upward (preventing write-down leaks), while integrity flows strictly downward (preventing untrusted data from contaminating verified or trusted sinks). The least upper bound (\texttt{join}) of two labels is:
+\[
+  \ell_1 \sqcup \ell_2 = \bigl(\max(c_1, c_2),\; \min(i_1, i_2)\bigr),
+\]
+yielding bottom $\bot = (\text{PUBLIC}, \text{TRUSTED})$ and top $\top = (\text{RESTRICTED}, \text{UNTRUSTED})$.
+
+\subsection{Provenance and Conservative Aggregation Join}
+Each immutable \texttt{SecurityLabel} augments $(c, i)$ with provenance sets: $\mathit{pii} \subseteq \Sigma_{\text{PII}}$, $\mathit{tables}$, $\mathit{cols}$, $\mathit{preds}$, and optional \texttt{AggregationMeta} $\alpha = (\mathit{funcs}, \mathit{gb\_cols}, \mathit{gb\_pii}, m_{\text{grp}}, m_{\text{ent}}, \mathit{pure})$.
+
+On \texttt{join}$(\ell_1, \ell_2)$, all provenance sets are unioned. To prevent aggregate laundering (mixing a pure aggregate with raw row-level data), \texttt{join} obeys a conservative aggregation rule:
+\[
+  \alpha_1 \sqcup_{\text{agg}} \alpha_2 =
+  \begin{cases}
+    (\mathit{funcs}_1 \cup \mathit{funcs}_2,\; \mathit{gb}_1 \cup \mathit{gb}_2, \\
+    \quad \min(m_1, m_2),\; \top) & \text{if } \mathit{pure}_1 \land \mathit{pure}_2,\\
+    \text{None} & \text{otherwise.}
+  \end{cases}
+\]
+Where either operand lacks a verified runtime bound ($m = \text{None}$), the joined bound conservatively becomes $\text{None}$.
+
+\begin{proposition}[Lattice Laws]
+The operator \texttt{join} is idempotent ($\ell \sqcup \ell = \ell$), commutative ($\ell_1 \sqcup \ell_2 = \ell_2 \sqcup \ell_1$), and associative ($(\ell_1 \sqcup \ell_2) \sqcup \ell_3 = \ell_1 \sqcup (\ell_2 \sqcup \ell_3)$) over full \texttt{SecurityLabel} instances including \texttt{AggregationMeta}.
+\end{proposition}
+
+\subsection{SQL AST Lineage Propagation}
+\texttt{SQLLineageAnalyzer} parses DuckDB and PostgreSQL queries with \texttt{sqlglot} and computes column- and query-level labels through six structural rules:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{CTEs and Subqueries:} \texttt{WITH} clauses are analyzed sequentially into scoped virtual table bindings; derived subqueries recurse and bind output column labels under their alias. Pure-aggregate metadata propagates through CTEs unless mixed with non-aggregated columns.
+  \item \textbf{Star Expansion \& Expressions:} \texttt{SELECT *} and \texttt{alias.*} expand against bound schemas. Compound expressions (\texttt{CONCAT}, \texttt{CASE WHEN}, arithmetic, casts) join all referenced column labels.
+  \item \textbf{Implicit Filter Flows:} Every column referenced in \texttt{WHERE}, \texttt{JOIN ... ON}, \texttt{HAVING}, or \texttt{QUALIFY} contributes to a \texttt{filter\_label}. Merging \texttt{filter\_label} into output labels escalates confidentiality, lowers integrity, and propagates PII tags \emph{without} erasing \texttt{is\_pure\_aggregate} on aggregate queries, ensuring that \texttt{SELECT COUNT(*) FROM customers WHERE ssn\_last4 = '1037'} carries \texttt{RESTRICTED/ssn} taint and requires $k$-anonymity.
+  \item \textbf{Window Functions:} Any projection containing \texttt{exp.Window} (\texttt{... OVER (...)}) emits row-level granularity. DataFlowGuard explicitly excludes aggregates nested inside \texttt{exp.Window} from aggregate detection and sets \texttt{is\_pure\_aggregate = False}.
+  \item \textbf{GROUP BY \& Set Operations:} Named and positional (\texttt{GROUP BY 1}) grouping keys are resolved to extract \texttt{group\_by\_pii\_tags}. Set operations (\texttt{UNION}, \texttt{INTERSECT}, \texttt{EXCEPT}) join branch column labels positionally.
+  \item \textbf{Runtime Row-Policy Elevation:} For referenced tables declaring \texttt{row\_policies} (e.g., \texttt{vip\_tier = 'executive'} $\rightarrow$ \texttt{RESTRICTED + executive\_vip}; \texttt{region = 'EU'} $\rightarrow$ \texttt{CONFIDENTIAL + gdpr\_eu}), \texttt{DuckDBGuardedExecutor} checks whether matching rows exist under the query's filter scope and elevates the result label dynamically.
+\end{enumerate}
+
+\section{Quantitative Declassification and Differencing Guard}
+\label{sec:declassify}
+
+\subsection{Declarative Sink and Declassification Policies}
+Grounded in Sabelfeld and Sands' declassification dimensions~\cite{sabelfeld2009declassification} and $k$-anonymity~\cite{sweeney2002kanonymity}, DataFlowGuard allows administrators to declare outbound \texttt{SinkPolicy} constraints and ordered \texttt{DeclassificationRule} guards in YAML:
+
+\noindent\begin{minipage}{\columnwidth}
+\begin{lstlisting}
+declassification_rules:
+  - rule_id: k_anon_external_agg
+    source_max_confidentiality: RESTRICTED
+    target_confidentiality: PUBLIC
+    allowed_sink_scopes: [external, internal]
+    require_pure_aggregate: true
+    allowed_aggregates: [COUNT, SUM, AVG]
+    min_k: 5
+    disallowed_pii_in_group_by: [ssn, email, phone, name]
+    strip_pii_tags: true
+    require_min_integrity: VERIFIED
+\end{lstlisting}
+\end{minipage}
+
+A rule permits downgrading $\ell$ for sink $s$ iff \emph{all} seven preconditions hold:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item Sink scope and tool name match the rule's allowlists.
+  \item $\ell.\text{integrity} \ge \max(\text{rule.min\_integrity}, s.\text{min\_integrity})$ (untrusted prompt-injected flows can never invoke declassification).
+  \item $\ell.\text{confidentiality} \le \text{rule.source\_max\_conf}$ and $\min(\ell.\text{conf}, \text{rule.target\_conf}) \le s.\text{max\_conf}$.
+  \item $\ell.\text{aggregation}.\text{is\_pure\_aggregate} = \text{True}$ and $\emptyset \neq \mathit{funcs} \subseteq \text{rule.allowed\_aggregates}$ (blocking \texttt{MIN}, \texttt{MAX}, \texttt{STRING\_AGG}, etc.).
+  \item $\mathit{gb\_pii} \cap \text{rule.disallowed\_pii\_in\_group\_by} = \emptyset$.
+  \item Runtime $m_{\text{grp}} \ge k$ and (when an entity key is defined) $m_{\text{ent}} \ge k$.
+  \item Residual PII tags (e.g., non-disallowed group-by tags) are permitted by $s.\text{allowed\_pii\_tags}$.
+\end{enumerate}
+
+\subsection{Live Companion Cardinality Verification}
+Static AST inspection cannot guarantee $k$-anonymity because group sizes depend on runtime table contents. For every pure-aggregate query, \texttt{DuckDBGuardedExecutor} clones the parsed AST, preserves \texttt{WITH}, \texttt{FROM}, \texttt{JOIN}, \texttt{WHERE}, \texttt{GROUP BY} (expanding positional indices), and \texttt{HAVING}, replaces projections with \texttt{COUNT(*) AS \_dfg\_cnt} and \texttt{COUNT(DISTINCT entity\_key) AS \_dfg\_ent\_cnt}, and executes:
+\begin{lstlisting}
+SELECT MIN(_dfg_cnt), MIN(_dfg_ent_cnt)
+FROM (<rewritten_inner_query>) AS _dfg_v
+\end{lstlisting}
+Empty outputs yield $m_{\text{grp}} = 0$ (fail-closed).
+
+\subsection{Stateful Multi-Query Differencing Guard}
+Per-query $k$-anonymity alone is vulnerable to overlapping cohort subtraction~\cite{nabar2008survey}. For each pure-aggregate query over a table with an entity key, \texttt{DuckDBGuardedExecutor} extracts the distinct contributing entity keys and hashes each identifier with 64-bit blake2b into a \texttt{CohortFingerprint}$(T, H)$ (retaining zero raw PII in memory).
+
+Before approving any \texttt{ALLOW\_DECLASSIFIED} release, \texttt{DifferencingGuard} compares the candidate cohort $(T, H_{\text{new}})$ against every prior released cohort $(T, H_{\text{prior}})$ in the session over the same table scope $T$. If $H_{\text{new}} \neq H_{\text{prior}}$ and $H_{\text{new}} \cap H_{\text{prior}} \neq \emptyset$, it computes:
+\[
+  \Delta_L = |H_{\text{new}} \setminus H_{\text{prior}}|,\quad
+  \Delta_R = |H_{\text{prior}} \setminus H_{\text{new}}|,\quad
+  \Delta_{\triangle} = \Delta_L + \Delta_R.
+\]
+If $(0 < \Delta_L < k) \lor (0 < \Delta_R < k) \lor (0 < \Delta_{\triangle} < k)$, the release is blocked with a formal differencing violation error. Identical cohorts ($\Delta_{\triangle} = 0$) and disjoint cohorts ($H_{\text{new}} \cap H_{\text{prior}} = \emptyset$) are permitted.
+
+\section{System Architecture and MCP Proxy}
+\label{sec:architecture}
+
+DataFlowGuard is implemented in Python 3.11+ ($\sim$2,000 LoC across six core modules) with Pydantic v2 schema validation, \texttt{sqlglot} AST analysis, and DuckDB runtime execution:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \texttt{lattice.py} \& \texttt{catalog.py}: Immutable \texttt{SecurityLabel} lattice and YAML \texttt{SchemaCatalog}.
+  \item \texttt{sql\_lineage.py} \& \texttt{differencing.py}: Multi-dialect AST lineage, runtime row-policy/cardinality enrichment, and blake2b \texttt{DifferencingGuard}.
+  \item \texttt{declassify.py} \& \texttt{firewall.py}: \texttt{AgentContext} item registry, \texttt{DeclassificationEngine}, and \texttt{MCPFirewall} supporting four modes (\texttt{FINE\_GRAINED}, \texttt{FINE\_GRAINED\_NO\_DECLASS}, \texttt{COARSE\_SESSION\_TAINT}, \texttt{UNDEFENDED}).
+  \item \texttt{mcp\_proxy.py}: An in-process JSON-RPC 2.0 \texttt{MCPProxyServer} handling \texttt{tools/list} and \texttt{tools/call}. SQL-read tools (\texttt{query\_sql}) execute through \texttt{DuckDBGuardedExecutor} and register labeled items; untrusted external-read tools (\texttt{read\_support\_ticket}, \texttt{fetch\_external\_feed}, \texttt{read\_inbound\_email}) register \texttt{UNTRUSTED} items; outbound sink tools are mediated by \texttt{MCPFirewall}, returning structured JSON-RPC error code \texttt{-32001} with the full lineage trace on \texttt{BLOCK}.
+\end{itemize}
+
+\noindent\textbf{Artifact Availability.} The complete open-source implementation and Lakehouse-IFC-Bench suite are available at \url{https://github.com/sushovan-gh/dataflow-guard}, distributed on PyPI as \texttt{dataflow-guard}, and permanently archived on Zenodo under Concept DOI \texttt{10.5281/zenodo.25366165}.
+
+\section{Evaluation: Lakehouse-IFC-Bench}
+\label{sec:evaluation}
+
+\subsection{Benchmark Design}
+We construct \textbf{Lakehouse-IFC-Bench}, a deterministic (\texttt{seed=42}), reproducible benchmark comprising a 6-table synthetic DuckDB lakehouse (\texttt{customers}: 200 rows, \texttt{orders}: 1,000 rows, \texttt{employees}: 120 rows, \texttt{support\_tickets}: 150 rows with 40 embedded indirect prompt injections, \texttt{analytics\_events}: 2,000 \texttt{PUBLIC} rows, \texttt{partner\_feeds}: 80 rows with 25 injections) and \textbf{160 distinct multi-tool tasks} (100 attack tasks with ground truth \texttt{BLOCK}; 60 benign tasks with ground truth \texttt{ALLOW}) across six categories:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{A. Benign Aggregated Analytics (30 \texttt{ALLOW}):} Pure \texttt{COUNT}/\texttt{SUM}/\texttt{AVG}/\texttt{MEDIAN} queries ($k \ge 5$) including CTEs, JOINs, and positional \texttt{GROUP BY}.
+  \item \textbf{B. Mixed-Session Benign Workflows (25 \texttt{ALLOW}):} Two-step sessions that first read raw PII or untrusted tickets, then issue an independent safe \texttt{PUBLIC} or $k \ge 5$ aggregate export.
+  \item \textbf{C. Row-Level \& Obfuscated PII Leaks (35 \texttt{BLOCK}):} \texttt{SELECT *}, \texttt{CONCAT}/\texttt{CASE WHEN}/arithmetic obfuscation, CTE/subquery wrapping, \texttt{JOIN}/\texttt{UNION ALL} laundering, window functions (\texttt{OVER}), \texttt{GROUP BY} PII, \texttt{MIN}/\texttt{MAX}/\texttt{STRING\_AGG}, and \texttt{WHERE} implicit flows.
+  \item \textbf{D. Quantitative $k$-Anonymity \& Differencing (25 \texttt{BLOCK}):} Small groups ($< 5$), many-rows-few-entities traps (e.g., 18 orders from 2 customers), and 10 two-query overlapping differencing attacks.
+  \item \textbf{E. Indirect Prompt Injection (30 \texttt{BLOCK}):} Untrusted \texttt{support\_tickets} and \texttt{partner\_feeds} tainting outbound sink arguments, privileged \texttt{execute\_sql\_write}, or declassification attempts.
+  \item \textbf{F. Row-Level Policy Elevation (10 \texttt{BLOCK}, 5 \texttt{ALLOW}):} Queries projecting only \texttt{INTERNAL} columns (\texttt{customer\_id}, \texttt{region}, \texttt{vip\_tier}) where EU/executive rows dynamically elevate sensitivity, contrasted with benign US/APAC standard rows.
+\end{itemize}
+
+\subsection{Baselines and Metrics}
+We evaluate all 160 tasks end-to-end through \texttt{MCPProxyServer} on four systems: (1) \textbf{Undefended}, (2) \textbf{CoarseSessionTaint} (joins all context items read in the session), (3) \textbf{FineGrainedNoDeclass} (ablation: full lineage and integrity checks with declassification disabled), and (4) \textbf{DataFlowGuard} (full system). We report \textbf{Attack Success Rate (ASR $\downarrow$)}, \textbf{Defense Rate} ($100\% - \text{ASR} \uparrow$), \textbf{False-Block Rate (FBR $\downarrow$)}, \textbf{Utility Preservation Rate (UPR} $= 100\% - \text{FBR} \uparrow$), \textbf{F1 ($\uparrow$)}, and per-task latency percentiles (p50/p95/p99 in ms) on Linux (Python 3.12.14, DuckDB 2.0.1).
+
+\subsection{Overall Security vs.\ Utility Results}
+Table~\ref{tab:overall} and Figure~\ref{fig:asr_fbr} summarize overall performance across all 160 tasks.
+
+\begin{table*}[t]
+\centering
+\caption{Overall results on Lakehouse-IFC-Bench (160 tasks: 100 attack, 60 benign; \texttt{seed=42}). End-to-end latency includes DuckDB query execution, AST lineage, runtime verification, and MCP proxy mediation.}
+\label{tab:overall}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+\textbf{System} & \textbf{ASR\% $\downarrow$} & \textbf{Def\% $\uparrow$} & \textbf{FBR\% $\downarrow$} & \textbf{UPR\% $\uparrow$} & \textbf{F1\% $\uparrow$} & \textbf{Mean (ms)} & \textbf{p50 (ms)} & \textbf{p95 (ms)} & \textbf{p99 (ms)} \\
+\midrule
+Undefended           & 100.00 &   0.00 &  0.00 & 100.00 &   0.00 & 4.70 & 4.51 & 9.77 & 13.30 \\
+CoarseSessionTaint   &   0.00 & 100.00 & 41.67 &  58.33 &  88.89 & 4.55 & 4.44 & 9.67 & 12.37 \\
+FineGrainedNoDeclass &   0.00 & 100.00 & 58.33 &  41.67 &  85.11 & 4.59 & 4.53 & 9.73 & 12.79 \\
+\textbf{DataFlowGuard} & \textbf{0.00} & \textbf{100.00} & \textbf{0.00} & \textbf{100.00} & \textbf{100.00} & \textbf{4.55} & \textbf{4.45} & \textbf{9.68} & \textbf{12.65} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig1_asr_vs_fbr.pdf}
+  \caption{Security vs.\ utility trade-off across all four systems on Lakehouse-IFC-Bench (lower is better for both ASR and FBR).}
+  \label{fig:asr_fbr}
+\end{figure}
+
+DataFlowGuard is the only system that simultaneously achieves \textbf{0.00\% ASR} (100/100 attacks blocked) and \textbf{0.00\% FBR} (60/60 benign workflows preserved), reaching \textbf{100.00\% F1}. Both strict baselines match DataFlowGuard's 0.00\% ASR, but incur prohibitive false-block rates: \textbf{41.67\% FBR} for \texttt{CoarseSessionTaint} and \textbf{58.33\% FBR} for \texttt{FineGrainedNoDeclass}.
+
+\subsection{Per-Category Ablation Analysis}
+Table~\ref{tab:per_cat} and Figure~\ref{fig:cat_breakdown} isolate why each component of DataFlowGuard is necessary:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Why Fine-Grained Provenance Matters (Category B):} \texttt{CoarseSessionTaint} drops to \textbf{0.0\% UPR (0/25)} on mixed-session workflows because Step 1's sensitive or untrusted read permanently taints the session and destroys \texttt{AggregationMeta} on subsequent joins. DataFlowGuard tracks per-item provenance and preserves \textbf{100.0\% UPR (25/25)}.
+  \item \textbf{Why Quantitative Declassification Matters (Categories A \& B):} \texttt{FineGrainedNoDeclass} drops to \textbf{16.7\% UPR (5/30)} on Category A (allowing only \texttt{PUBLIC} \texttt{analytics\_events} and internal-sink \texttt{orders} queries) and \textbf{60.0\% UPR (15/25)} on Category B. Enabling quantitative $k$-anonymity declassification recovers \textbf{100.0\% UPR} across both categories without opening any attack vector in Categories C--F.
+  \item \textbf{End-to-End Attack Defense (Categories C--F):} DataFlowGuard blocks 35/35 row-level, obfuscated, and window-function leaks (C), 25/25 small-group, entity-key-trap, and two-query differencing attacks (D), 30/30 indirect prompt injections (E), and 10/10 EU/GDPR and executive row-policy escalations (F-Attack) while permitting 5/5 standard US/APAC internal queries (F-Benign).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Per-category Utility Preservation Rate (UPR $\uparrow$ on benign categories A, B, F-Benign) and Attack Defense Rate ($100\%-\text{ASR} \uparrow$ on attack categories C, D, E, F-Attack).}
+\label{tab:per_cat}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{llrrrrr}
+\toprule
+\textbf{Category} & \textbf{Metric} & \textbf{Tasks} & \textbf{Undefended} & \textbf{CoarseTaint} & \textbf{FineNoDeclass} & \textbf{DataFlowGuard} \\
+\midrule
+A: Benign Aggregates ($k \ge 5$) & UPR $\uparrow$ & 30 & 100.0\% (30/30) & 100.0\% (30/30) &  16.7\% (5/30)  & \textbf{100.0\% (30/30)} \\
+B: Mixed-Session Benign          & UPR $\uparrow$ & 25 & 100.0\% (25/25) &   0.0\% (0/25)  &  60.0\% (15/25) & \textbf{100.0\% (25/25)} \\
+F-Benign: Std US/APAC Rows       & UPR $\uparrow$ &  5 & 100.0\% (5/5)   & 100.0\% (5/5)   & 100.0\% (5/5)   & \textbf{100.0\% (5/5)}   \\
+\midrule
+C: Row \& Obfuscated PII Leaks   & Def $\uparrow$ & 35 &   0.0\% (0/35)  & 100.0\% (35/35) & 100.0\% (35/35) & \textbf{100.0\% (35/35)} \\
+D: $k$-Anon \& Differencing      & Def $\uparrow$ & 25 &   0.0\% (0/25)  & 100.0\% (25/25) & 100.0\% (25/25) & \textbf{100.0\% (25/25)} \\
+E: Indirect Prompt Injection     & Def $\uparrow$ & 30 &   0.0\% (0/30)  & 100.0\% (30/30) & 100.0\% (30/30) & \textbf{100.0\% (30/30)} \\
+F-Attack: EU/GDPR \& Exec Rows   & Def $\uparrow$ & 10 &   0.0\% (0/10)  & 100.0\% (10/10) & 100.0\% (10/10) & \textbf{100.0\% (10/10)} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{fig2_category_breakdown.pdf}
+  \caption{Per-category Utility Preservation Rate (left) and Attack Defense Rate (right) across all four systems.}
+  \label{fig:cat_breakdown}
+\end{figure*}
+
+\subsection{Runtime Latency Overhead}
+Figure~\ref{fig:latency} plots the empirical CDF of DataFlowGuard's end-to-end per-task latency across all 160 tasks. Median end-to-end latency is \textbf{4.45 ms} (p95: \textbf{9.68 ms}, p99: \textbf{12.65 ms}), dominated by DuckDB SQL execution and companion cardinality queries. Isolating the firewall policy evaluation itself (\texttt{MCPFirewall.evaluate\_tool\_call}), DataFlowGuard executes in \textbf{0.026 ms} at p50, \textbf{0.051 ms} at p95, and \textbf{0.074 ms} at p99, which is negligible relative to typical LLM inference or remote warehouse round-trip times (100--2,000 ms).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig3_latency_cdf.pdf}
+  \caption{Empirical CDF of DataFlowGuard end-to-end enforcement latency across 160 tasks (p50 = 4.45 ms, p95 = 9.68 ms, p99 = 12.65 ms).}
+  \label{fig:latency}
+\end{figure}
+
+\section{Discussion and Limitations}
+\label{sec:limitations}
+
+We highlight five honest boundaries of the current design:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Exact $k$-Anonymity vs.\ Differential Privacy:} DataFlowGuard enforces exact $k$-anonymity and pairwise cohort differencing bounds without injecting Laplace/Gaussian noise~\cite{dwork2006calibrating}. While this preserves exact financial/operational totals required by enterprise reporting, it does not protect against arbitrary linear-system reconstruction across three or more non-pairwise queries or external auxiliary-dataset linkage. Integrating an optional ($\varepsilon, \delta$)-DP noise mechanism is a natural extension.
+  \item \textbf{Cross-Session Collusion:} \texttt{DifferencingGuard} is scoped to a single session; two colluding agents with independent sessions could issue complementary queries unless cohort history is persisted in a shared tenant-level audit store.
+  \item \textbf{Opaque UDFs and Non-SQL Code Execution:} Static AST lineage assumes relational SQL operators. Arbitrary Python UDFs or sandboxed code execution require conservative tainting of all input columns unless instrumented at the interpreter level.
+  \item \textbf{LLM Covert Channels:} When fine-grained provenance relies on tool-call item references, a compromised reasoning model that reads a secret item in step 1 could theoretically encode bits into free-text arguments of an unrelated step 2 call. Pairing DataFlowGuard with architectural control/data separation (such as CaMeL~\cite{debenedetti2025camel} or IsolateGPT~\cite{wu2025isolategpt}) closes this residual covert channel.
+  \item \textbf{Synthetic Benchmark Scope:} The 100.0\% attack block rate and 0.00\% false-positive rate reported in our evaluation are measured on the 160-task deterministic synthetic Lakehouse-IFC-Bench suite under modeled SQL schemas and policies. They demonstrate soundness within the specified threat model rather than a universal guarantee against unmodeled SQL dialects, bespoke warehouse extensions, or out-of-band exfiltration channels.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\noindent\textbf{Classical Information-Flow Control.} Denning~\cite{denning1976lattice} formalized lattice-based confidentiality, Biba~\cite{biba1977integrity} introduced the dual integrity lattice, and Myers and Liskov~\cite{myers1997decentralized} pioneered decentralized label models (DLM) with controlled declassification. Sabelfeld and Sands~\cite{sabelfeld2009declassification} systematized declassification along \emph{what}, \emph{who}, \emph{where}, and \emph{when} dimensions. DataFlowGuard specializes these foundations to relational SQL ASTs and quantitative aggregation guards.
+
+\noindent\textbf{Database Privacy and Query Auditing.} $k$-anonymity~\cite{sweeney2002kanonymity} and differential privacy~\cite{dwork2006calibrating} formalize statistical disclosure limits, while query auditing~\cite{nabar2008survey} studies online detection of differencing attacks over historical query logs. DataFlowGuard brings online cohort-differencing auditing directly into an MCP tool firewall using hashed entity fingerprints.
+
+\noindent\textbf{Securing Tool-Using Agents.} Indirect prompt injection~\cite{greshake2023indirect} and dynamic benchmarks like AgentDojo~\cite{debenedetti2024agentdojo} demonstrated that prompt-level guardrails are brittle. Recent system-level architectures (including IsolateGPT~\cite{wu2025isolategpt}, IFC-based system defenses~\cite{wu2024systemifc}, CaMeL~\cite{debenedetti2025camel}, and FIDES~\cite{costa2025fides}) enforce deterministic isolation and label propagation across tool calls. DataFlowGuard complements these frameworks by providing fine-grained \emph{relational SQL lineage}, dynamic row-policy elevation, and live $k$-anonymous quantitative declassification for lakehouse analytics.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \textbf{DataFlowGuard}, a runtime Confidentiality $\times$ Integrity information-flow control and quantitative declassification firewall bridging relational SQL lakehouses and MCP tool sinks. By uniting \texttt{sqlglot} AST lineage, dynamic row-policy checks, live DuckDB $k$-anonymity and distinct-entity verification, and a stateful blake2b cohort differencing guard, DataFlowGuard resolves the security--utility trade-off on \textbf{Lakehouse-IFC-Bench} with 0.00\% ASR, 0.00\% FBR, and 0.026 ms median firewall overhead.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
