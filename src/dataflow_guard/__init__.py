@@ -8,10 +8,17 @@ from dataflow_guard.declassify import (
     DeclassificationRule,
     SinkPolicy,
 )
+from dataflow_guard.differencing import (
+    CohortFingerprint,
+    DifferencingCheckResult,
+    DifferencingGuard,
+    hash_entity_id,
+)
 from dataflow_guard.firewall import (
     AgentContext,
     CoarseSessionTaintBaseline,
     DecisionType,
+    FineGrainedNoDeclassBaseline,
     FirewallMode,
     LabeledItem,
     MCPFirewall,
@@ -30,6 +37,7 @@ from dataflow_guard.lattice import (
     join_all,
     label_from_dict,
 )
+from dataflow_guard.mcp_proxy import MCPProxyServer, MCPToolInterceptor
 from dataflow_guard.sql_lineage import (
     ColumnLineage,
     DuckDBGuardedExecutor,
@@ -46,6 +54,7 @@ __all__ = [
     "AgentContext",
     "AggregationMeta",
     "CoarseSessionTaintBaseline",
+    "CohortFingerprint",
     "ColumnLineage",
     "ColumnPolicy",
     "Confidentiality",
@@ -54,12 +63,17 @@ __all__ = [
     "DeclassificationPolicy",
     "DeclassificationResult",
     "DeclassificationRule",
+    "DifferencingCheckResult",
+    "DifferencingGuard",
     "DuckDBGuardedExecutor",
+    "FineGrainedNoDeclassBaseline",
     "FirewallMode",
     "GuardedQueryResult",
     "Integrity",
     "LabeledItem",
     "MCPFirewall",
+    "MCPProxyServer",
+    "MCPToolInterceptor",
     "PolicyDecision",
     "QueryLineage",
     "RowPolicy",
@@ -71,6 +85,7 @@ __all__ = [
     "UndefendedBaseline",
     "__version__",
     "flows_to",
+    "hash_entity_id",
     "join",
     "join_all",
     "label_from_dict",

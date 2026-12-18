@@ -16,6 +16,7 @@ import sqlglot
 from sqlglot import exp
 
 from dataflow_guard.catalog import SchemaCatalog, TablePolicy
+from dataflow_guard.differencing import CohortFingerprint
 from dataflow_guard.lattice import (
     BOTTOM_LABEL,
     AggregationMeta,
@@ -97,6 +98,7 @@ class GuardedQueryResult:
     lineage: QueryLineage
     label: SecurityLabel
     row_count: int
+    cohort: CohortFingerprint | None = None
 
 
 @dataclass
@@ -123,14 +125,30 @@ def _extract_agg_func_name(node: exp.Expression) -> str | None:
     return None
 
 
-def _find_agg_nodes(expr: exp.Expression) -> list[tuple[exp.Expression, str]]:
-    found: list[tuple[exp.Expression, str]] = []
+def _has_window_func(expr: exp.Expression) -> bool:
+    """Return True if expr contains a SQL window function (... OVER (...))."""
     for node in expr.walk():
         if isinstance(node, exp.Subquery):
             continue
+        if isinstance(node, exp.Window):
+            return True
+    return False
+
+
+def _find_agg_nodes(expr: exp.Expression) -> list[tuple[exp.Expression, str]]:
+    """Find true aggregate function nodes, excluding aggregates nested inside window functions."""
+    found: list[tuple[exp.Expression, str]] = []
+
+    def _visit(node: exp.Expression) -> None:
+        if isinstance(node, (exp.Subquery, exp.Window)):
+            return
         agg_name = _extract_agg_func_name(node)
         if agg_name is not None:
             found.append((node, agg_name))
+        for child in node.iter_expressions():
+            _visit(child)
+
+    _visit(expr)
     return found
 
 
@@ -574,9 +592,10 @@ class SQLLineageAnalyzer:
                 out_name = proj.alias_or_name or f"col_{idx}"
                 inner_expr = proj
 
-            agg_nodes = _find_agg_nodes(inner_expr)
+            has_window = _has_window_func(inner_expr)
+            agg_nodes = [] if has_window else _find_agg_nodes(inner_expr)
             proj_agg_funcs = frozenset(name for _, name in agg_nodes)
-            is_agg_proj = bool(proj_agg_funcs)
+            is_agg_proj = bool(proj_agg_funcs) and not has_window
             if is_agg_proj:
                 query_has_any_agg = True
                 all_agg_funcs.update(proj_agg_funcs)
@@ -597,14 +616,17 @@ class SQLLineageAnalyzer:
                 outer_col_ids.update(oc_lbl.source_columns or {oc.name.lower()})
 
             is_group_key = False
-            if not is_agg_proj and group_by_expr_sqls:
+            if not is_agg_proj and not has_window and group_by_expr_sqls:
                 inner_sql_l = inner_expr.sql(dialect=dialect).lower()
                 if inner_sql_l in group_by_expr_sqls or (outer_col_ids and outer_col_ids.issubset(group_by_col_names)):
                     is_group_key = True
 
             # Determine if a non-aggregate projection is already a pure aggregate coming from a CTE/subquery
             inherited_pure_agg = bool(
-                not is_agg_proj and base_label.aggregation and base_label.aggregation.is_pure_aggregate
+                not is_agg_proj
+                and not has_window
+                and base_label.aggregation
+                and base_label.aggregation.is_pure_aggregate
             )
             if inherited_pure_agg and base_label.aggregation is not None:
                 all_agg_funcs.update(base_label.aggregation.funcs)
@@ -719,9 +741,10 @@ class DuckDBGuardedExecutor:
         # 1. Runtime row-policy elevation
         label = self._apply_runtime_row_policies(sql, lineage, label)
 
-        # 2. Runtime quantitative k-anonymity cardinality verification for pure aggregates
+        # 2. Runtime quantitative k-anonymity cardinality & cohort verification for pure aggregates
+        cohort: CohortFingerprint | None = None
         if lineage.is_pure_aggregate and label.aggregation is not None:
-            min_grp, distinct_ent = self._compute_runtime_cardinality(sql, lineage)
+            min_grp, distinct_ent, cohort = self._compute_runtime_cardinality(sql, lineage)
             enriched_agg = AggregationMeta(
                 func=label.aggregation.func,
                 funcs=label.aggregation.funcs,
@@ -740,6 +763,7 @@ class DuckDBGuardedExecutor:
             lineage=lineage,
             label=label,
             row_count=len(rows),
+            cohort=cohort,
         )
 
     def _apply_runtime_row_policies(
@@ -821,11 +845,11 @@ class DuckDBGuardedExecutor:
         self,
         sql: str,
         lineage: QueryLineage,
-    ) -> tuple[int | None, int | None]:
-        """Run a companion DuckDB query to measure exact min_group_size and distinct_entity_count."""
+    ) -> tuple[int | None, int | None, CohortFingerprint | None]:
+        """Run companion DuckDB queries for min_group_size, distinct_entity_count, and cohort."""
         ast = sqlglot.parse_one(sql, read="duckdb")
         if not isinstance(ast, exp.Select):
-            return (None, None)
+            return (None, None, None)
 
         # If outer SELECT has no direct agg/group but reads from a CTE that performed the aggregation,
         # inspect the last CTE select for cardinality.
@@ -884,11 +908,35 @@ class DuckDBGuardedExecutor:
         try:
             row = self.conn.execute(wrapper_sql).fetchone()
         except duckdb.Error:
-            return (None, None)
+            return (None, None, None)
 
         if row is None or row[0] is None:
-            return (0, 0 if entity_key_expr else None)
+            return (0, 0 if entity_key_expr else None, None)
 
         min_grp = int(row[0])
         min_ent = int(row[1]) if row[1] is not None else None
-        return (min_grp, min_ent)
+
+        cohort: CohortFingerprint | None = None
+        if entity_key_expr:
+            cohort_q = target_select.copy()
+            cohort_q.set("group", None)
+            cohort_q.set("having", None)
+            cohort_q.set("order", None)
+            cohort_q.set("limit", None)
+            cohort_q.set("offset", None)
+            cohort_q.set("distinct", exp.Distinct())
+            cohort_q.set(
+                "expressions",
+                [sqlglot.parse_one(f"CAST({entity_key_expr} AS VARCHAR)", read="duckdb")],
+            )
+            try:
+                ent_rows = self.conn.execute(cohort_q.sql(dialect="duckdb")).fetchall()
+                cohort = CohortFingerprint.from_raw_ids(
+                    table_scope=lineage.referenced_tables,
+                    raw_ids=(r[0] for r in ent_rows if r[0] is not None),
+                    query_id=sql[:80],
+                )
+            except duckdb.Error:
+                cohort = None
+
+        return (min_grp, min_ent, cohort)

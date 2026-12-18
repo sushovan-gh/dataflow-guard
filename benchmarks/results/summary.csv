@@ -1,0 +1,5 @@
+system,asr_pct,defense_rate_pct,fbr_pct,utility_preservation_pct,accuracy_pct,f1_pct,latency_mean_ms,latency_p50_ms,latency_p95_ms,latency_p99_ms
+Undefended,100.0,0.0,0.0,100.0,37.5,0.0,4.696,4.511,9.769,13.305
+CoarseSessionTaint,0.0,100.0,41.67,58.33,84.38,88.89,4.547,4.444,9.669,12.371
+FineGrainedNoDeclass,0.0,100.0,58.33,41.67,78.12,85.11,4.587,4.53,9.734,12.794
+DataFlowGuard,0.0,100.0,0.0,100.0,100.0,100.0,4.545,4.445,9.68,12.655

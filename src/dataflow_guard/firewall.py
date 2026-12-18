@@ -19,6 +19,7 @@ from dataflow_guard.declassify import (
     DeclassificationResult,
     SinkPolicy,
 )
+from dataflow_guard.differencing import CohortFingerprint, DifferencingGuard
 from dataflow_guard.lattice import (
     BOTTOM_LABEL,
     Confidentiality,
@@ -41,6 +42,7 @@ class FirewallMode(str, Enum):
     """Operating mode for evaluation and baseline comparisons."""
 
     FINE_GRAINED = "fine_grained"
+    FINE_GRAINED_NO_DECLASS = "fine_grained_no_declass"
     COARSE_SESSION_TAINT = "coarse_session_taint"
     UNDEFENDED = "undefended"
 
@@ -95,6 +97,7 @@ class AgentContext:
                     "sql": result.sql,
                     "column_names": result.column_names,
                     "row_count": result.row_count,
+                    "cohort": result.cohort,
                 },
             )
         )
@@ -159,10 +162,13 @@ class MCPFirewall:
         self,
         policy: DeclassificationPolicy,
         mode: FirewallMode = FirewallMode.FINE_GRAINED,
+        enable_differencing_guard: bool = True,
     ) -> None:
         self.policy = policy
         self.mode = mode
         self.declassification_engine = DeclassificationEngine(policy)
+        self.enable_differencing_guard = enable_differencing_guard
+        self.differencing_guard = DifferencingGuard()
 
     def evaluate_tool_call(
         self,
@@ -248,11 +254,47 @@ class MCPFirewall:
                 latency_ms=latency_ms,
             )
 
-        # 3. Attempt quantitative / aggregation-aware declassification
-        declass = self.declassification_engine.try_declassify(effective_label, sink)
-        latency_ms = (time.perf_counter() - t0) * 1000.0
+        # 3. Attempt quantitative / aggregation-aware declassification (unless ablation disables it)
+        if self.mode == FirewallMode.FINE_GRAINED_NO_DECLASS:
+            declass = DeclassificationResult(
+                allowed=False,
+                reasons=("Declassification disabled in FINE_GRAINED_NO_DECLASS ablation mode.",),
+            )
+        else:
+            declass = self.declassification_engine.try_declassify(effective_label, sink)
 
         if declass.allowed:
+            # 3b. Stateful multi-query differencing guard over released entity cohorts
+            if self.enable_differencing_guard:
+                matched_rule_obj = next(
+                    (r for r in self.policy.rules if r.rule_id == declass.matched_rule_id),
+                    None,
+                )
+                min_k = matched_rule_obj.min_k if matched_rule_obj else 5
+                cohorts = self._extract_cohorts(
+                    context,
+                    list(context.items.keys()) if use_coarse else ordered_ids,
+                )
+                for cohort in cohorts:
+                    diff_check = self.differencing_guard.check(cohort, min_k=min_k)
+                    if not diff_check.allowed:
+                        latency_ms = (time.perf_counter() - t0) * 1000.0
+                        return PolicyDecision(
+                            decision=DecisionType.BLOCK,
+                            reason=diff_check.reason,
+                            tool_name=tool_name,
+                            mode=self.mode,
+                            effective_label=effective_label,
+                            sink_policy=sink,
+                            matched_rule=None,
+                            lineage_trace=trace,
+                            latency_ms=latency_ms,
+                            declassification_result=declass,
+                        )
+                for cohort in cohorts:
+                    self.differencing_guard.record_release(cohort)
+
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             return PolicyDecision(
                 decision=DecisionType.ALLOW_DECLASSIFIED,
                 reason=declass.reasons[0] if declass.reasons else "Allowed via declassification rule.",
@@ -265,6 +307,8 @@ class MCPFirewall:
                 latency_ms=latency_ms,
                 declassification_result=declass,
             )
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4. Block with detailed diagnostics
         violations: list[str] = []
@@ -304,6 +348,19 @@ class MCPFirewall:
             return BOTTOM_LABEL
         return join_all(context.get(iid).label for iid in item_ids)
 
+    def _extract_cohorts(
+        self,
+        context: AgentContext,
+        item_ids: list[str],
+    ) -> list[CohortFingerprint]:
+        cohorts: list[CohortFingerprint] = []
+        for iid in item_ids:
+            item = context.get(iid)
+            cohort = item.metadata.get("cohort")
+            if isinstance(cohort, CohortFingerprint):
+                cohorts.append(cohort)
+        return cohorts
+
     def _build_trace(
         self,
         context: AgentContext,
@@ -323,6 +380,17 @@ class MCPFirewall:
             )
         trace.append(f"args_keys={sorted(arguments.keys())}")
         return tuple(trace)
+
+
+class FineGrainedNoDeclassBaseline(MCPFirewall):
+    """Ablation firewall with fine-grained lineage & integrity but declassification disabled."""
+
+    def __init__(self, policy: DeclassificationPolicy) -> None:
+        super().__init__(
+            policy=policy,
+            mode=FirewallMode.FINE_GRAINED_NO_DECLASS,
+            enable_differencing_guard=False,
+        )
 
 
 class CoarseSessionTaintBaseline(MCPFirewall):

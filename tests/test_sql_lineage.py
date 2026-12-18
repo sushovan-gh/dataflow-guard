@@ -147,3 +147,14 @@ def test_write_query_detection(analyzer: SQLLineageAnalyzer) -> None:
     assert lin.is_write_query is True
     assert "customers" in lin.referenced_tables
     assert not lin.is_pure_aggregate
+
+
+def test_window_function_is_not_pure_aggregate(analyzer: SQLLineageAnalyzer) -> None:
+    lin = analyzer.analyze(
+        "SELECT department, SUM(salary) OVER (PARTITION BY department) AS dept_total "
+        "FROM employees"
+    )
+    assert lin.is_pure_aggregate is False
+    assert lin.result_label.aggregation is None
+    assert lin.result_label.confidentiality == Confidentiality.RESTRICTED
+    assert "compensation" in lin.result_label.pii_tags
