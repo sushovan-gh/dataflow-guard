@@ -90,3 +90,16 @@ uv run python -m benchmarks.lakehouse_ifc_bench.plot_figures
 ## Author & License
 
 Created by **Sushovan Mandal** (Independent Researcher). Released under the [MIT License](LICENSE).
+
+## Citation
+
+If you use this repository in your work, please cite:
+
+```bibtex
+@misc{mandal2026dataflowguard,
+  author       = {Sushovan Mandal},
+  title        = {DataFlowGuard: Fine-Grained Relational Information-Flow Control and Quantitative Declassification for Lakehouse-to-MCP Systems},
+  year         = {2026},
+  howpublished = {\url{https://github.com/sushovan-gh/dataflow-guard}}
+}
+```
