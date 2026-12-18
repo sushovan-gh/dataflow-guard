@@ -5,6 +5,7 @@ title: "DataFlowGuard: Fine-Grained Relational Information-Flow Control and Quan
 authors:
   - family-names: "Mandal"
     given-names: "Sushovan"
+    orcid: "https://orcid.org/0009-0007-6603-7833"
 repository-code: "https://github.com/sushovan-gh/dataflow-guard"
 url: "https://github.com/sushovan-gh/dataflow-guard"
 license: MIT
