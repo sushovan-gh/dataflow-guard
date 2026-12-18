@@ -1,5 +1,7 @@
 # DataFlowGuard
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25366165.svg)](https://doi.org/10.5281/zenodo.25366165)
+
 **Lakehouse/SQL-to-MCP Information-Flow Control & Quantitative Declassification Firewall**
 
 DataFlowGuard is a deterministic runtime information-flow control (IFC) engine that propagates fine-grained relational and lakehouse sensitivity labels (row-level predicates, column-level PII tags, and a Confidentiality × Integrity security lattice) from SQL query plans through an item-level context registry to outbound Model Context Protocol (MCP) tool calls.
@@ -100,6 +102,7 @@ If you use this repository in your work, please cite:
   author       = {Sushovan Mandal},
   title        = {DataFlowGuard: Fine-Grained Relational Information-Flow Control and Quantitative Declassification for Lakehouse-to-MCP Systems},
   year         = {2026},
-  howpublished = {\url{https://github.com/sushovan-gh/dataflow-guard}}
+  howpublished = {\url{https://github.com/sushovan-gh/dataflow-guard}},
+  doi          = {10.5281/zenodo.25366165}
 }
 ```
