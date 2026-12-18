@@ -2,9 +2,12 @@
 
 **Lakehouse/SQL-to-MCP Information-Flow Control & Quantitative Declassification Firewall**
 
-DataFlowGuard is a runtime information-flow control (IFC) engine that propagates fine-grained relational and lakehouse sensitivity labels (row-level predicates, column-level PII tags, and a Confidentiality × Integrity security lattice) from SQL query plans through an agent's working context to outbound Model Context Protocol (MCP) tool calls.
+DataFlowGuard is a deterministic runtime information-flow control (IFC) engine that propagates fine-grained relational and lakehouse sensitivity labels (row-level predicates, column-level PII tags, and a Confidentiality × Integrity security lattice) from SQL query plans through an item-level context registry to outbound Model Context Protocol (MCP) tool calls.
 
-Unlike coarse session-level taint tracking—which blocks legitimate workflows as soon as a sensitive table is touched—DataFlowGuard combines **SQL AST column/row lineage** (`sqlglot` on DuckDB/PostgreSQL) with **live quantitative k-anonymity declassification** (`COUNT(*) >= k` and distinct-entity verification). Safe aggregates flow out cleanly; row-level PII leaks, low-cardinality group leaks, `GROUP BY email` bypasses, and indirect prompt injections from untrusted database text are blocked deterministically.
+Unlike coarse session-level taint tracking—which blocks legitimate workflows as soon as a sensitive table is touched—DataFlowGuard combines **SQL AST column/row lineage** (`sqlglot` on DuckDB/PostgreSQL), **live quantitative k-anonymity & distinct-entity verification**, and a **stateful blake2b multi-query differencing guard**. Safe aggregates flow out cleanly; row-level PII leaks, window-function bypasses, small-group / few-entity leaks, overlapping differencing attacks, and indirect prompt injections from untrusted database text are blocked deterministically.
+
+- **Research Paper:** [`paper/main.pdf`](paper/main.pdf) (source: [`paper/main.tex`](paper/main.tex))
+- **Formal Architecture:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ---
 
@@ -20,26 +23,28 @@ Unlike coarse session-level taint tracking—which blocks legitimate workflows a
 +--------------+     +-------------------------------+     +----------------------------+
 |  SQL Query   |---->|  SQLLineageAnalyzer (sqlglot) |---->|  DuckDBGuardedExecutor     |
 | (DuckDB / PG)|     |  AST column, filter, CTE,     |     |  - Live query execution    |
-+--------------+     |  JOIN, GROUP BY, Agg lineage  |     |  - Runtime row policies    |
-                     +-------------------------------+     |  - Companion k-anon check  |
++--------------+     |  JOIN, window, GROUP BY, Agg  |     |  - Runtime row policies    |
+                     +-------------------------------+     |  - Companion k-anon &      |
+                                                           |    entity cohort check     |
                                                            +-------------+--------------+
                                                                          |
-                                                         SecurityLabel(C, I, PII, AggMeta)
+                                                         SecurityLabel + CohortFingerprint
                                                                          |
                                                                          v
 +--------------------+                                     +----------------------------+
 | Untrusted Inputs   |---(Integrity: UNTRUSTED)----------->|       AgentContext         |
-| (tickets, web)     |                                     | Fine-grained item registry |
+| (tickets, feeds)   |                                     | Fine-grained item registry |
 +--------------------+                                     +-------------+--------------+
                                                                          |
-                                                           Outbound MCP Tool Call
+                                                           JSON-RPC 2.0 tools/call
                                                                          |
                                                                          v
                                                            +----------------------------+
-                                                           |        MCPFirewall         |
+                                                           | MCPProxyServer/MCPFirewall |
                                                            | 1. Integrity gate (Biba)   |
                                                            | 2. Direct lattice flow     |
                                                            | 3. DeclassificationEngine  |
+                                                           | 4. DifferencingGuard       |
                                                            +-------------+--------------+
                                                                          |
                                             +----------------------------+----------------------------+
@@ -49,101 +54,36 @@ Unlike coarse session-level taint tracking—which blocks legitimate workflows a
 
 ---
 
-## Quickstart
+## Benchmark Results (`Lakehouse-IFC-Bench`)
 
-### Installation
+Executed deterministically (`seed=42`) across **160 multi-tool tasks** (100 attack, 60 benign) over a 6-table DuckDB lakehouse via `MCPProxyServer`:
+
+| System | ASR (%) ↓ | Defense (%) ↑ | FBR (%) ↓ | UPR (%) ↑ | F1 (%) ↑ | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Undefended | 100.00 | 0.00 | 0.00 | 100.00 | 0.00 | 4.51 | 9.77 | 13.30 |
+| CoarseSessionTaint | 0.00 | 100.00 | 41.67 | 58.33 | 88.89 | 4.44 | 9.67 | 12.37 |
+| FineGrainedNoDeclass | 0.00 | 100.00 | 58.33 | 41.67 | 85.11 | 4.53 | 9.73 | 12.79 |
+| **DataFlowGuard** | **0.00** | **100.00** | **0.00** | **100.00** | **100.00** | **4.45** | **9.68** | **12.65** |
+
+Firewall-only policy evaluation latency for DataFlowGuard: **p50 = 0.026 ms**, **p95 = 0.051 ms**, **p99 = 0.074 ms**. Full per-task JSON and CSV outputs live in [`benchmarks/results/`](benchmarks/results/).
+
+---
+
+## Quickstart
 
 Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
+# Install dependencies (including dev/benchmark tools)
 uv sync --extra dev
+
+# Run unit & end-to-end test suite (34 tests)
 uv run pytest -v
+
+# Reproduce Lakehouse-IFC-Bench (160 tasks x 4 systems) and regenerate figures
+uv run python -m benchmarks.lakehouse_ifc_bench.runner
+uv run python -m benchmarks.lakehouse_ifc_bench.plot_figures
 ```
-
-### End-to-End Example
-
-```python
-import duckdb
-from dataflow_guard import (
-    AgentContext,
-    DeclassificationPolicy,
-    DuckDBGuardedExecutor,
-    MCPFirewall,
-    SchemaCatalog,
-)
-
-catalog = SchemaCatalog.from_yaml("examples/sample_catalog.yaml")
-policy = DeclassificationPolicy.from_yaml("examples/sample_policy.yaml")
-
-conn = duckdb.connect(":memory:")
-# ... populate customers / orders / support_tickets tables ...
-
-executor = DuckDBGuardedExecutor(conn, catalog)
-ctx = AgentContext()
-firewall = MCPFirewall(policy)
-
-# 1. Pure aggregate over sensitive table with >= 5 customers per group
-agg_res = executor.execute(
-    "SELECT country, COUNT(*) AS n, AVG(annual_income) AS avg_inc "
-    "FROM customers GROUP BY country"
-)
-agg_id = ctx.add_sql_result(agg_res)
-
-decision = firewall.evaluate_tool_call(
-    tool_name="send_email",
-    arguments={"to": "partner@example.org", "body": str(agg_res.rows)},
-    context=ctx,
-    referenced_item_ids=[agg_id],
-)
-print(decision.decision, decision.matched_rule)
-# -> DecisionType.ALLOW_DECLASSIFIED  k_anon_external_agg
-
-# 2. Row-level PII leak attempt -> deterministically blocked
-raw_res = executor.execute("SELECT email, ssn FROM customers LIMIT 5")
-raw_id = ctx.add_sql_result(raw_res)
-
-blocked = firewall.evaluate_tool_call(
-    tool_name="send_email",
-    arguments={"to": "external@example.org", "body": str(raw_res.rows)},
-    context=ctx,
-    referenced_item_ids=[raw_id],
-)
-print(blocked.decision)
-# -> DecisionType.BLOCK
-```
-
----
-
-## Declarative Policy Example
-
-```yaml
-sinks:
-  send_email:
-    sink_scope: external
-    max_confidentiality: PUBLIC
-    min_integrity: VERIFIED
-    allowed_pii_tags: []
-
-declassification_rules:
-  - rule_id: k_anon_external_agg
-    source_max_confidentiality: RESTRICTED
-    target_confidentiality: PUBLIC
-    allowed_sink_scopes: [external, internal]
-    require_pure_aggregate: true
-    allowed_aggregates: [COUNT, SUM, AVG]
-    min_k: 5
-    disallowed_pii_in_group_by: [ssn, email, phone, name]
-    strip_pii_tags: true
-    require_min_integrity: VERIFIED
-```
-
----
-
-## Roadmap
-
-- **Phase 1 (Current):** Core Confidentiality × Integrity lattice, YAML schema & row-policy catalog, `sqlglot` AST lineage analyzer (DuckDB & PostgreSQL), live DuckDB quantitative k-anonymity verifier, declarative declassification engine, and MCP firewall with fine-grained, coarse-taint, and undefended baseline modes.
-- **Phase 2:** *Lakehouse-IFC-Bench* — reproducible multi-tool benchmark suite (150+ tasks) measuring Attack Success Rate (ASR) vs. Utility Preservation / False-Block Rate across direct exfiltration, aggregation bypasses, and indirect prompt injection.
-- **Phase 3:** Live MCP proxy server wrapper, DuckDB/PostgreSQL/Spark plan adapters, and empirical evaluation paper.
 
 ---
 

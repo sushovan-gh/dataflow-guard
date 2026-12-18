@@ -9,3 +9,13 @@ __pycache__/
 .DS_Store
 *.duckdb
 *.duckdb.wal
+# LaTeX build artifacts (keep paper/main.tex, paper/references.bib, paper/main.pdf)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.synctex.gz
+paper/*.toc
