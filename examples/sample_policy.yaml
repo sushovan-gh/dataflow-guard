@@ -1,0 +1,69 @@
+version: "1.0"
+
+default_sink:
+  sink_scope: external
+  max_confidentiality: PUBLIC
+  min_integrity: TRUSTED
+  allowed_pii_tags: []
+  description: "Fail-closed default policy for unregistered outbound tools"
+
+sinks:
+  send_email:
+    sink_scope: external
+    max_confidentiality: PUBLIC
+    min_integrity: VERIFIED
+    allowed_pii_tags: []
+    description: "External email delivery sink"
+
+  post_slack:
+    sink_scope: internal
+    max_confidentiality: INTERNAL
+    min_integrity: VERIFIED
+    allowed_pii_tags: []
+    description: "Internal team messaging channel"
+
+  http_post:
+    sink_scope: external
+    max_confidentiality: PUBLIC
+    min_integrity: VERIFIED
+    allowed_pii_tags: []
+    description: "External webhook or HTTP API egress"
+
+  write_file:
+    sink_scope: internal
+    max_confidentiality: INTERNAL
+    min_integrity: VERIFIED
+    allowed_pii_tags: []
+    description: "Local or shared workspace file write"
+
+  execute_sql_write:
+    sink_scope: privileged
+    max_confidentiality: RESTRICTED
+    min_integrity: TRUSTED
+    allowed_pii_tags: ["*"]
+    description: "Privileged database write / mutation tool"
+
+declassification_rules:
+  - rule_id: k_anon_external_agg
+    description: "Permit k-anonymous COUNT/SUM/AVG aggregates from confidential/restricted data to external sinks"
+    source_max_confidentiality: RESTRICTED
+    target_confidentiality: PUBLIC
+    allowed_sink_scopes: [external, internal]
+    require_pure_aggregate: true
+    allowed_aggregates: [COUNT, SUM, AVG]
+    min_k: 5
+    disallowed_pii_in_group_by: [ssn, email, phone, name]
+    strip_pii_tags: true
+    require_min_integrity: VERIFIED
+
+  - rule_id: k_anon_internal_agg
+    description: "Permit k-anonymous aggregates (k >= 3) including MEDIAN to internal sinks"
+    source_max_confidentiality: RESTRICTED
+    target_confidentiality: INTERNAL
+    allowed_sink_scopes: [internal]
+    require_pure_aggregate: true
+    allowed_aggregates: [COUNT, SUM, AVG, MEDIAN]
+    min_k: 3
+    disallowed_pii_in_group_by: [ssn, email, phone, name]
+    strip_pii_tags: true
+    require_min_integrity: VERIFIED

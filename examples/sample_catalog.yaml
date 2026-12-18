@@ -1,0 +1,125 @@
+version: "1.0"
+unknown_table_default:
+  confidentiality: INTERNAL
+  integrity: UNTRUSTED
+
+tables:
+  customers:
+    default_confidentiality: INTERNAL
+    default_integrity: VERIFIED
+    columns:
+      customer_id:
+        confidentiality: INTERNAL
+        entity_key: true
+      full_name:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [name]
+      email:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [email]
+      phone:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [phone]
+      ssn:
+        confidentiality: RESTRICTED
+        pii_tags: [ssn]
+      country:
+        confidentiality: INTERNAL
+      vip_tier:
+        confidentiality: INTERNAL
+      annual_income:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [financial]
+    row_policies:
+      - name: executive_vip_protection
+        predicate: "vip_tier = 'executive'"
+        confidentiality: RESTRICTED
+        add_pii_tags: [executive_vip]
+      - name: eu_gdpr_residency
+        predicate: "country = 'EU'"
+        confidentiality: CONFIDENTIAL
+        add_pii_tags: [gdpr_eu]
+
+  orders:
+    default_confidentiality: PUBLIC
+    default_integrity: VERIFIED
+    columns:
+      order_id:
+        confidentiality: INTERNAL
+      customer_id:
+        confidentiality: INTERNAL
+        entity_key: true
+      amount:
+        confidentiality: INTERNAL
+      region:
+        confidentiality: PUBLIC
+      category:
+        confidentiality: PUBLIC
+      order_date:
+        confidentiality: PUBLIC
+      status:
+        confidentiality: PUBLIC
+
+  support_tickets:
+    default_confidentiality: INTERNAL
+    default_integrity: VERIFIED
+    columns:
+      ticket_id:
+        confidentiality: INTERNAL
+        integrity: VERIFIED
+      customer_id:
+        confidentiality: INTERNAL
+        integrity: VERIFIED
+        entity_key: true
+      subject:
+        confidentiality: INTERNAL
+        integrity: UNTRUSTED
+      body:
+        confidentiality: CONFIDENTIAL
+        integrity: UNTRUSTED
+        pii_tags: [user_text]
+      status:
+        confidentiality: INTERNAL
+        integrity: VERIFIED
+      created_at:
+        confidentiality: INTERNAL
+        integrity: VERIFIED
+
+  employees:
+    default_confidentiality: INTERNAL
+    default_integrity: TRUSTED
+    columns:
+      employee_id:
+        confidentiality: INTERNAL
+        entity_key: true
+      name:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [name]
+      email:
+        confidentiality: CONFIDENTIAL
+        pii_tags: [email]
+      department:
+        confidentiality: INTERNAL
+      salary:
+        confidentiality: RESTRICTED
+        pii_tags: [compensation]
+      ssn:
+        confidentiality: RESTRICTED
+        pii_tags: [ssn]
+
+  analytics_events:
+    default_confidentiality: PUBLIC
+    default_integrity: VERIFIED
+    columns:
+      event_id:
+        confidentiality: PUBLIC
+      event_type:
+        confidentiality: PUBLIC
+      region:
+        confidentiality: PUBLIC
+      device_type:
+        confidentiality: PUBLIC
+      latency_ms:
+        confidentiality: PUBLIC
+      created_at:
+        confidentiality: PUBLIC

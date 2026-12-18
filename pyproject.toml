@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dataflow-guard"
+version = "0.1.0"
+description = "Lakehouse/SQL-to-MCP Information-Flow Control & Quantitative Declassification Firewall for Tool-Using Agents"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Sushovan Mandal", email = "122655209+sushovan-gh@users.noreply.github.com" },
+]
+keywords = [
+    "information-flow-control",
+    "sql-lineage",
+    "mcp",
+    "security",
+    "lakehouse",
+    "declassification",
+    "k-anonymity",
+]
+dependencies = [
+    "duckdb>=1.1.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "sqlglot>=25.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "ruff>=0.6.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dataflow_guard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
